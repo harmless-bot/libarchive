@@ -56,7 +56,9 @@ struct attr_counter {
 
 struct attr_counter_set {
 	struct attr_counter *uid_list;
+	struct attr_counter *uname_list;
 	struct attr_counter *gid_list;
+	struct attr_counter *gname_list;
 	struct attr_counter *mode_list;
 	struct attr_counter *flags_list;
 };
@@ -141,6 +143,9 @@ struct mtree {
 		mode_t		mode;
 		unsigned long	fflags_set;
 		unsigned long	fflags_clear;
+		struct archive_string uname;
+		struct archive_string gname;
+		struct archive_string fflags_text;
 	} set;
 	struct attr_counter_set	acs;
 	int classic;
@@ -428,10 +433,21 @@ mtree_indent(struct mtree *mtree)
 	archive_string_empty(&mtree->ebuf);
 }
 
+static int
+archive_string_equal(const struct archive_string *a,
+    const struct archive_string *b)
+{
+	if (a->length != b->length)
+		return (0);
+	if (a->length == 0)
+		return (1);
+	return (memcmp(a->s, b->s, a->length) == 0);
+}
+
 /*
  * Write /set keyword.
- * Set the most used value of uid, gid, mode and fflags, which are
- * collected by the attr_counter_set_collect() function.
+ * Set the most used value of uname, uid, gname, gid, mode and fflags,
+ * which are collected by the attr_counter_set_collect() function.
  */
 static void
 write_global(struct mtree *mtree)
@@ -439,12 +455,13 @@ write_global(struct mtree *mtree)
 	struct archive_string setstr;
 	struct archive_string unsetstr;
 	struct attr_counter_set *acs;
-	int keys, oldkeys, effkeys;
+	int keys, oldkeys, newkeys, effkeys;
 
 	archive_string_init(&setstr);
 	archive_string_init(&unsetstr);
 	keys = mtree->keys & SET_KEYS;
 	oldkeys = mtree->set.keys;
+	newkeys = oldkeys;
 	effkeys = keys;
 	acs = &mtree->acs;
 	if (mtree->set.processing) {
@@ -452,23 +469,39 @@ write_global(struct mtree *mtree)
 		 * Check if the global data needs updating.
 		 */
 		effkeys &= ~F_TYPE;
+		if (acs->uname_list == NULL)
+			effkeys &= ~F_UNAME;
+		else if ((oldkeys & F_UNAME) != 0) {
+			if (acs->uname_list->count < 2 ||
+			    archive_string_equal(&mtree->set.uname,
+				&acs->uname_list->m_entry->uname))
+				effkeys &= ~F_UNAME;
+		}
 		if (acs->uid_list == NULL)
-			effkeys &= ~(F_UNAME | F_UID);
-		else if (oldkeys & (F_UNAME | F_UID)) {
+			effkeys &= ~F_UID;
+		else if ((oldkeys & F_UID) != 0) {
 			if (acs->uid_list->count < 2 ||
 			    mtree->set.uid == acs->uid_list->m_entry->uid)
-				effkeys &= ~(F_UNAME | F_UID);
+				effkeys &= ~F_UID;
+		}
+		if (acs->gname_list == NULL)
+			effkeys &= ~F_GNAME;
+		else if ((oldkeys & F_GNAME) != 0) {
+			if (acs->gname_list->count < 2 ||
+			    archive_string_equal(&mtree->set.gname,
+				&acs->gname_list->m_entry->gname))
+				effkeys &= ~F_GNAME;
 		}
 		if (acs->gid_list == NULL)
-			effkeys &= ~(F_GNAME | F_GID);
-		else if (oldkeys & (F_GNAME | F_GID)) {
+			effkeys &= ~F_GID;
+		else if ((oldkeys & F_GID) != 0) {
 			if (acs->gid_list->count < 2 ||
 			    mtree->set.gid == acs->gid_list->m_entry->gid)
-				effkeys &= ~(F_GNAME | F_GID);
+				effkeys &= ~F_GID;
 		}
 		if (acs->mode_list == NULL)
 			effkeys &= ~F_MODE;
-		else if (oldkeys & F_MODE) {
+		else if ((oldkeys & F_MODE) != 0) {
 			if (acs->mode_list->count < 2 ||
 			    mtree->set.mode == acs->mode_list->m_entry->mode)
 				effkeys &= ~F_MODE;
@@ -480,18 +513,24 @@ write_global(struct mtree *mtree)
 			    (acs->flags_list->m_entry->fflags_set ==
 				mtree->set.fflags_set &&
 			     acs->flags_list->m_entry->fflags_clear ==
-				mtree->set.fflags_clear))
+				mtree->set.fflags_clear &&
+			     archive_string_equal(&mtree->set.fflags_text,
+				&acs->flags_list->m_entry->fflags_text)))
 				effkeys &= ~F_FLAGS;
 		}
 	} else {
+		if (acs->uname_list == NULL)
+			effkeys &= ~F_UNAME;
 		if (acs->uid_list == NULL)
-			keys &= ~(F_UNAME | F_UID);
+			effkeys &= ~F_UID;
+		if (acs->gname_list == NULL)
+			effkeys &= ~F_GNAME;
 		if (acs->gid_list == NULL)
-			keys &= ~(F_GNAME | F_GID);
+			effkeys &= ~F_GID;
 		if (acs->mode_list == NULL)
-			keys &= ~F_MODE;
+			effkeys &= ~F_MODE;
 		if (acs->flags_list == NULL)
-			keys &= ~F_FLAGS;
+			effkeys &= ~F_FLAGS;
 	}
 	if ((keys & effkeys & F_TYPE) != 0) {
 		if (mtree->dironly) {
@@ -501,13 +540,19 @@ write_global(struct mtree *mtree)
 			archive_strcat(&setstr, " type=file");
 			mtree->set.type = AE_IFREG;
 		}
+		newkeys |= F_TYPE;
 	}
 	if ((keys & effkeys & F_UNAME) != 0) {
-		if (archive_strlen(&(acs->uid_list->m_entry->uname)) > 0) {
+		if (archive_strlen(&(acs->uname_list->m_entry->uname)) > 0) {
 			archive_strcat(&setstr, " uname=");
-			mtree_quote(&setstr, acs->uid_list->m_entry->uname.s);
+			mtree_quote(&setstr,
+			    acs->uname_list->m_entry->uname.s);
+			archive_string_copy(&mtree->set.uname,
+			    &acs->uname_list->m_entry->uname);
+			newkeys |= F_UNAME;
 		} else {
-			keys &= ~F_UNAME;
+			newkeys &= ~F_UNAME;
+			archive_string_empty(&mtree->set.uname);
 			if ((oldkeys & F_UNAME) != 0)
 				archive_strcat(&unsetstr, " uname");
 		}
@@ -516,13 +561,19 @@ write_global(struct mtree *mtree)
 		mtree->set.uid = acs->uid_list->m_entry->uid;
 		archive_string_sprintf(&setstr, " uid=%jd",
 		    (intmax_t)mtree->set.uid);
+		newkeys |= F_UID;
 	}
 	if ((keys & effkeys & F_GNAME) != 0) {
-		if (archive_strlen(&(acs->gid_list->m_entry->gname)) > 0) {
+		if (archive_strlen(&(acs->gname_list->m_entry->gname)) > 0) {
 			archive_strcat(&setstr, " gname=");
-			mtree_quote(&setstr, acs->gid_list->m_entry->gname.s);
+			mtree_quote(&setstr,
+			    acs->gname_list->m_entry->gname.s);
+			archive_string_copy(&mtree->set.gname,
+			    &acs->gname_list->m_entry->gname);
+			newkeys |= F_GNAME;
 		} else {
-			keys &= ~F_GNAME;
+			newkeys &= ~F_GNAME;
+			archive_string_empty(&mtree->set.gname);
 			if ((oldkeys & F_GNAME) != 0)
 				archive_strcat(&unsetstr, " gname");
 		}
@@ -531,11 +582,13 @@ write_global(struct mtree *mtree)
 		mtree->set.gid = acs->gid_list->m_entry->gid;
 		archive_string_sprintf(&setstr, " gid=%jd",
 		    (intmax_t)mtree->set.gid);
+		newkeys |= F_GID;
 	}
 	if ((keys & effkeys & F_MODE) != 0) {
 		mtree->set.mode = acs->mode_list->m_entry->mode;
 		archive_string_sprintf(&setstr, " mode=%o",
 		    (unsigned int)mtree->set.mode);
+		newkeys |= F_MODE;
 	}
 	if ((keys & effkeys & F_FLAGS) != 0) {
 		if (archive_strlen(
@@ -547,8 +600,14 @@ write_global(struct mtree *mtree)
 			    acs->flags_list->m_entry->fflags_set;
 			mtree->set.fflags_clear =
 			    acs->flags_list->m_entry->fflags_clear;
+			archive_string_copy(&mtree->set.fflags_text,
+			    &acs->flags_list->m_entry->fflags_text);
+			newkeys |= F_FLAGS;
 		} else {
-			keys &= ~F_FLAGS;
+			newkeys &= ~F_FLAGS;
+			mtree->set.fflags_set = 0;
+			mtree->set.fflags_clear = 0;
+			archive_string_empty(&mtree->set.fflags_text);
 			if ((oldkeys & F_FLAGS) != 0)
 				archive_strcat(&unsetstr, " flags");
 		}
@@ -559,7 +618,7 @@ write_global(struct mtree *mtree)
 	if (setstr.length > 0)
 		archive_string_sprintf(&mtree->buf, "/set%s\n", setstr.s);
 	archive_string_free(&setstr);
-	mtree->set.keys = keys;
+	mtree->set.keys = newkeys;
 	mtree->set.processing = 1;
 }
 
@@ -642,7 +701,7 @@ attr_counter_set_collect(struct mtree *mtree, struct mtree_entry *me)
 	struct attr_counter_set *acs = &mtree->acs;
 	int keys = mtree->keys;
 
-	if (keys & (F_UNAME | F_UID)) {
+	if (keys & F_UID) {
 		if (acs->uid_list == NULL) {
 			acs->uid_list = attr_counter_new(me, NULL);
 			if (acs->uid_list == NULL)
@@ -658,7 +717,25 @@ attr_counter_set_collect(struct mtree *mtree, struct mtree_entry *me)
 				return (-1);
 		}
 	}
-	if (keys & (F_GNAME | F_GID)) {
+	if (keys & F_UNAME) {
+		if (acs->uname_list == NULL) {
+			acs->uname_list = attr_counter_new(me, NULL);
+			if (acs->uname_list == NULL)
+				return (-1);
+		} else {
+			last = NULL;
+			for (ac = acs->uname_list; ac; ac = ac->next) {
+				if (archive_string_equal(&ac->m_entry->uname,
+				    &me->uname))
+					break;
+				last = ac;
+			}
+			if (attr_counter_inc(&acs->uname_list, ac, last,
+			    me) < 0)
+				return (-1);
+		}
+	}
+	if (keys & F_GID) {
 		if (acs->gid_list == NULL) {
 			acs->gid_list = attr_counter_new(me, NULL);
 			if (acs->gid_list == NULL)
@@ -671,6 +748,24 @@ attr_counter_set_collect(struct mtree *mtree, struct mtree_entry *me)
 				last = ac;
 			}
 			if (attr_counter_inc(&acs->gid_list, ac, last, me) < 0)
+				return (-1);
+		}
+	}
+	if (keys & F_GNAME) {
+		if (acs->gname_list == NULL) {
+			acs->gname_list = attr_counter_new(me, NULL);
+			if (acs->gname_list == NULL)
+				return (-1);
+		} else {
+			last = NULL;
+			for (ac = acs->gname_list; ac; ac = ac->next) {
+				if (archive_string_equal(&ac->m_entry->gname,
+				    &me->gname))
+					break;
+				last = ac;
+			}
+			if (attr_counter_inc(&acs->gname_list, ac, last,
+			    me) < 0)
 				return (-1);
 		}
 	}
@@ -700,7 +795,10 @@ attr_counter_set_collect(struct mtree *mtree, struct mtree_entry *me)
 			for (ac = acs->flags_list; ac; ac = ac->next) {
 				if (ac->m_entry->fflags_set == me->fflags_set &&
 				    ac->m_entry->fflags_clear ==
-							me->fflags_clear)
+							me->fflags_clear &&
+				    archive_string_equal(
+					&ac->m_entry->fflags_text,
+					&me->fflags_text))
 					break;
 				last = ac;
 			}
@@ -718,7 +816,9 @@ attr_counter_set_free(struct mtree *mtree)
 	struct attr_counter_set *acs = &mtree->acs;
 
 	attr_counter_free(&acs->uid_list);
+	attr_counter_free(&acs->uname_list);
 	attr_counter_free(&acs->gid_list);
+	attr_counter_free(&acs->gname_list);
 	attr_counter_free(&acs->mode_list);
 	attr_counter_free(&acs->flags_list);
 }
@@ -737,15 +837,21 @@ get_global_set_keys(struct mtree *mtree, struct mtree_entry *me)
 	if (mtree->set.keys == 0)
 		return (keys);/* /set is not used. */
 
-	if ((mtree->set.keys & (F_GNAME | F_GID)) != 0 &&
-	     mtree->set.gid == me->gid)
-		keys &= ~(F_GNAME | F_GID);
-	if ((mtree->set.keys & (F_UNAME | F_UID)) != 0 &&
-	     mtree->set.uid == me->uid)
-		keys &= ~(F_UNAME | F_UID);
+	if ((mtree->set.keys & F_GID) != 0 && mtree->set.gid == me->gid)
+		keys &= ~F_GID;
+	if ((mtree->set.keys & F_GNAME) != 0 &&
+	    archive_string_equal(&mtree->set.gname, &me->gname))
+		keys &= ~F_GNAME;
+	if ((mtree->set.keys & F_UID) != 0 && mtree->set.uid == me->uid)
+		keys &= ~F_UID;
+	if ((mtree->set.keys & F_UNAME) != 0 &&
+	    archive_string_equal(&mtree->set.uname, &me->uname))
+		keys &= ~F_UNAME;
 	if (mtree->set.keys & F_FLAGS) {
 		if (mtree->set.fflags_set == me->fflags_set &&
-		    mtree->set.fflags_clear == me->fflags_clear)
+		    mtree->set.fflags_clear == me->fflags_clear &&
+		    archive_string_equal(&mtree->set.fflags_text,
+			&me->fflags_text))
 			keys &= ~F_FLAGS;
 	}
 	if ((mtree->set.keys & F_MODE) != 0 && mtree->set.mode == me->mode)
@@ -1307,6 +1413,9 @@ archive_write_mtree_free(struct archive_write *a)
 	archive_string_free(&mtree->cur_dirstr);
 	archive_string_free(&mtree->ebuf);
 	archive_string_free(&mtree->buf);
+	archive_string_free(&mtree->set.uname);
+	archive_string_free(&mtree->set.gname);
+	archive_string_free(&mtree->set.fflags_text);
 	attr_counter_set_free(mtree);
 	free(mtree);
 	a->format_data = NULL;
@@ -1444,6 +1553,9 @@ archive_write_set_format_mtree_default(struct archive *_a, const char *fn)
 	mtree->mtree_entry = NULL;
 	mtree->first = 1;
 	memset(&(mtree->set), 0, sizeof(mtree->set));
+	archive_string_init(&mtree->set.uname);
+	archive_string_init(&mtree->set.gname);
+	archive_string_init(&mtree->set.fflags_text);
 	mtree->keys = DEFAULT_KEYS;
 	mtree->dironly = 0;
 	mtree->indent = 0;

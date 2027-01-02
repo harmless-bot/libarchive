@@ -300,3 +300,180 @@ DEFINE_TEST(test_write_format_mtree_nlink)
 	assert(strstr(buff, "nlink=1") == NULL);
 	assert(strstr(buff, "nlink=2") != NULL);
 }
+
+static void
+check_mtree_entry(struct archive *a, const char *path, int64_t uid,
+    const char *uname, int64_t gid, const char *gname, const char *fflags)
+{
+	struct archive_entry *ae;
+
+	failure("reading entry %s", path);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_next_header(a, &ae));
+	assertEqualString(path, archive_entry_pathname(ae));
+	if (uid >= 0)
+		assertEqualInt(uid, archive_entry_uid(ae));
+	if (uname != NULL)
+		assertEqualString(uname, archive_entry_uname(ae));
+	else
+		assert(archive_entry_uname(ae) == NULL);
+	if (gid >= 0)
+		assertEqualInt(gid, archive_entry_gid(ae));
+	if (gname != NULL)
+		assertEqualString(gname, archive_entry_gname(ae));
+	else
+		assert(archive_entry_gname(ae) == NULL);
+	if (fflags != NULL)
+		assertEqualString(fflags, archive_entry_fflags_text(ae));
+	else
+		assert(archive_entry_fflags_text(ae) == NULL);
+}
+
+static void
+write_mtree_entry_meta(struct archive *a, const char *path, mode_t mode,
+    int64_t uid, const char *uname, int64_t gid, const char *gname,
+    const char *fflags)
+{
+	struct archive_entry *ae;
+
+	assert((ae = archive_entry_new()) != NULL);
+	archive_entry_copy_pathname(ae, path);
+	archive_entry_set_mode(ae, mode);
+	archive_entry_set_uid(ae, uid);
+	if (uname != NULL)
+		archive_entry_copy_uname(ae, uname);
+	archive_entry_set_gid(ae, gid);
+	if (gname != NULL)
+		archive_entry_copy_gname(ae, gname);
+	if (fflags != NULL)
+		archive_entry_copy_fflags_text(ae, fflags);
+	if ((mode & AE_IFMT) == AE_IFREG)
+		archive_entry_set_size(ae, 0);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_header(a, ae));
+	archive_entry_free(ae);
+}
+
+DEFINE_TEST(test_write_format_mtree_use_set_state)
+{
+	struct archive *a;
+	struct archive_entry *ae;
+	size_t used;
+
+	/*
+	 * 1. Virtual parent directory has uid=0/gid=0 and empty uname/gname;
+	 *    subdirectory entries with uid=0/gid=0 must keep uname/gname.
+	 */
+	assert((a = archive_write_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_set_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_set_format_option(a, NULL, "use-set", "1"));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_open_memory(a, buff, sizeof(buff) - 1, &used));
+	write_mtree_entry_meta(a, "./sub/a", AE_IFREG | 0644,
+	    0, "root", 0, "wheel", NULL);
+	write_mtree_entry_meta(a, "./sub/b", AE_IFREG | 0644,
+	    0, "root", 0, "wheel", NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_write_free(a));
+
+	assert((a = archive_read_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_open_memory(a, buff, used));
+	check_mtree_entry(a, "./sub/a", 0, "root", 0, "wheel", NULL);
+	check_mtree_entry(a, "./sub/b", 0, "root", 0, "wheel", NULL);
+	assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+
+	/*
+	 * 2. Entries with the same uid/gid but different uname/gname must
+	 *    each preserve their own uname/gname.
+	 */
+	assert((a = archive_write_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_set_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_set_format_option(a, NULL, "use-set", "1"));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_open_memory(a, buff, sizeof(buff) - 1, &used));
+	write_mtree_entry_meta(a, "./a", AE_IFREG | 0644,
+	    0, "root", 0, "wheel", NULL);
+	write_mtree_entry_meta(a, "./b", AE_IFREG | 0644,
+	    0, "toor", 0, "staff", NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_write_free(a));
+
+	assert((a = archive_read_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_open_memory(a, buff, used));
+	check_mtree_entry(a, "./a", 0, "root", 0, "wheel", NULL);
+	check_mtree_entry(a, "./b", 0, "toor", 0, "staff", NULL);
+	assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+
+	/*
+	 * 3. With uname/gname enabled and uid/gid disabled, uname/gname
+	 *    must still be tracked independently of uid/gid.
+	 */
+	assert((a = archive_write_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_set_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_set_options(a, "use-set,!all,uname,gname,type"));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_open_memory(a, buff, sizeof(buff) - 1, &used));
+	write_mtree_entry_meta(a, "./a", AE_IFREG | 0644,
+	    1000, "alice", 1000, "devs", NULL);
+	write_mtree_entry_meta(a, "./b", AE_IFREG | 0644,
+	    0, "bob", 0, "ops", NULL);
+	write_mtree_entry_meta(a, "./c", AE_IFREG | 0644,
+	    1001, "alice", 1001, "devs", NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_write_free(a));
+
+	assert((a = archive_read_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_open_memory(a, buff, used));
+	check_mtree_entry(a, "./a", -1, "alice", -1, "devs", NULL);
+	check_mtree_entry(a, "./b", -1, "bob", -1, "ops", NULL);
+	check_mtree_entry(a, "./c", -1, "alice", -1, "devs", NULL);
+	assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+
+	/*
+	 * 4. An empty directory after /unset uname flags must not mark those
+	 *    keys active again in the writer's /set state.
+	 */
+	assert((a = archive_write_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_set_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_set_format_option(a, NULL, "use-set", "1"));
+	assertEqualIntA(a, ARCHIVE_OK,
+	    archive_write_open_memory(a, buff, sizeof(buff) - 1, &used));
+	write_mtree_entry_meta(a, "./d1/a", AE_IFREG | 0644,
+	    1000, "alice", 1000, "devs", "uchg");
+	write_mtree_entry_meta(a, "./d1/b", AE_IFREG | 0644,
+	    1000, "alice", 1000, "devs", "uchg");
+	write_mtree_entry_meta(a, "./d2/a", AE_IFREG | 0644,
+	    1001, NULL, 1001, NULL, NULL);
+	write_mtree_entry_meta(a, "./d2/b", AE_IFREG | 0644,
+	    1001, NULL, 1001, NULL, NULL);
+	write_mtree_entry_meta(a, "./d3", AE_IFDIR | 0755,
+	    1001, NULL, 1001, NULL, NULL);
+	write_mtree_entry_meta(a, "./d4/a", AE_IFREG | 0644,
+	    1000, "alice", 1000, "devs", "uchg");
+	assertEqualIntA(a, ARCHIVE_OK, archive_write_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_write_free(a));
+
+	assert((a = archive_read_new()) != NULL);
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_support_format_mtree(a));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_open_memory(a, buff, used));
+	check_mtree_entry(a, "./d1/a", 1000, "alice", 1000, "devs", "uchg");
+	check_mtree_entry(a, "./d1/b", 1000, "alice", 1000, "devs", "uchg");
+	check_mtree_entry(a, "./d2/a", 1001, NULL, 1001, NULL, NULL);
+	check_mtree_entry(a, "./d2/b", 1001, NULL, 1001, NULL, NULL);
+	check_mtree_entry(a, "./d3", 1001, NULL, 1001, NULL, NULL);
+	check_mtree_entry(a, "./d4/a", 1000, "alice", 1000, "devs", "uchg");
+	assertEqualIntA(a, ARCHIVE_EOF, archive_read_next_header(a, &ae));
+	assertEqualIntA(a, ARCHIVE_OK, archive_read_close(a));
+	assertEqualInt(ARCHIVE_OK, archive_read_free(a));
+}
